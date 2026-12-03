@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
-import { Check, Sparkles, Loader2, Copy, CheckCheck, RefreshCw, Crown } from 'lucide-react';
+import { Check, Sparkles, Loader2, Copy, CheckCheck, RefreshCw, Crown, PartyPopper } from 'lucide-react';
 import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { Badge } from '../components/ui';
@@ -25,12 +25,12 @@ const fmtAmount = (n) => {
   return s.includes('.') ? s.replace(/0+$/, '').replace(/\.$/, '') : s;
 };
 
-function PaymentHistory() {
+function PaymentHistory({ reloadKey }) {
   const [rows, setRows] = useState([]);
 
   useEffect(() => {
     api.get('/api/premium/history').then((d) => setRows(d.data || [])).catch(() => {});
-  }, []);
+  }, [reloadKey]);
 
   if (!rows.length) return null;
 
@@ -58,6 +58,7 @@ export default function Premium() {
 
   const [plans, setPlans] = useState([]);
   const [status, setStatus] = useState(null);
+  const [statusLoading, setStatusLoading] = useState(true);
   const [coin, setCoin] = useState('LTC');
   const [intent, setIntent] = useState(null);
   const [busy, setBusy] = useState(false);
@@ -65,12 +66,14 @@ export default function Premium() {
   const [copied, setCopied] = useState(null);
   const [msg, setMsg] = useState(null);
   const [left, setLeft] = useState(0);
+  const [done, setDone] = useState(false);
+  const [historyKey, setHistoryKey] = useState(0);
 
   const intentRef = useRef(null);
   useEffect(() => { intentRef.current = intent; }, [intent]);
 
   const loadStatus = useCallback(async () => {
-    if (!user) return;
+    if (!user) { setStatusLoading(false); return; }
     try {
       const s = await api.get('/api/premium/status');
       setStatus(s);
@@ -79,12 +82,22 @@ export default function Premium() {
         setLeft(Math.max(0, Math.floor((new Date(s.pending.expiresAt) - Date.now()) / 1000)));
       }
     } catch { /* offline */ }
+    finally { setStatusLoading(false); }
   }, [user]);
 
   useEffect(() => {
     api.get('/api/premium/plans').then((r) => r?.plans?.length && setPlans(r.plans)).catch(() => {});
     loadStatus();
   }, [loadStatus]);
+
+  const finish = useCallback((text) => {
+    setMsg({ ok: true, text });
+    setIntent(null);
+    setDone(true);
+    setHistoryKey((k) => k + 1);
+    loadStatus();
+    refresh?.();
+  }, [loadStatus, refresh]);
 
   const check = useCallback(async (silent) => {
     const current = intentRef.current;
@@ -95,15 +108,13 @@ export default function Premium() {
       const r = await api.post(`/api/premium/verify/${current.id}`);
 
       if (r.status === 'approved') {
-        setMsg({ ok: true, text: r.message || 'Payment confirmed. Premium activated.' });
-        setIntent(null);
-        loadStatus();
-        refresh?.();
+        finish(r.message || 'Payment confirmed. Premium activated.');
       } else if (r.status === 'expired') {
         setMsg({ ok: false, text: r.message || 'Payment window expired. Start again.' });
         setIntent(null);
       } else if (r.status === 'rejected') {
         setMsg({ ok: false, text: r.message || 'Transaction already used.' });
+        setHistoryKey((k) => k + 1);
       } else if (!silent) {
         setMsg({ ok: false, text: r.message || 'Payment nahi mila. Do Payment, phir Verify dabao.' });
       }
@@ -112,17 +123,26 @@ export default function Premium() {
     } finally {
       setChecking(false);
     }
-  }, [loadStatus, refresh]);
+  }, [finish]);
 
+  // auto-poll
   useEffect(() => {
-    if (!intent) return;
+    if (!intent || done) return;
     const id = setInterval(() => check(true), 12000);
     return () => clearInterval(id);
-  }, [intent, check]);
+  }, [intent, done, check]);
 
+  // countdown + auto expire
   useEffect(() => {
     if (!intent) return;
-    const tick = () => setLeft(Math.max(0, Math.floor((new Date(intent.expiresAt) - Date.now()) / 1000)));
+    const tick = () => {
+      const ms = new Date(intent.expiresAt) - Date.now();
+      setLeft(Math.max(0, Math.floor(ms / 1000)));
+      if (ms <= 0) {
+        setIntent(null);
+        setMsg({ ok: false, text: 'Payment window expire ho gaya. Naya QR banao.' });
+      }
+    };
     tick();
     const t = setInterval(tick, 1000);
     return () => clearInterval(t);
@@ -130,14 +150,17 @@ export default function Premium() {
 
   const start = async (planId) => {
     if (!user) return navigate('/login');
+    if (busy) return;
     setBusy(true);
     setMsg(null);
+    setDone(false);
 
     try {
       const r = await api.post('/api/premium/intent', { plan: planId, currency: coin });
 
       if (r.settled?.length) {
         setMsg({ ok: true, text: 'Tumhara pichla payment confirm ho gaya — premium active hai.' });
+        setHistoryKey((k) => k + 1);
         refresh?.();
         loadStatus();
       }
@@ -149,6 +172,16 @@ export default function Premium() {
     } finally {
       setBusy(false);
     }
+  };
+
+  // coin badla -> purana pending server pe cancel
+  const switchCoin = async (nextCoin) => {
+    if (nextCoin === coin) return;
+    setCoin(nextCoin);
+    setMsg(null);
+    const id = intent?.id;
+    setIntent(null);
+    if (id) await api.post(`/api/premium/cancel/${id}`).catch(() => {});
   };
 
   const changePlan = async () => {
@@ -167,11 +200,17 @@ export default function Premium() {
   const mm = String(Math.floor(left / 60)).padStart(2, '0');
   const ss = String(left % 60).padStart(2, '0');
 
-  const statCards = [
-    { label: 'Status', value: status?.label || (status?.premium ? 'Premium' : 'Free'), icon: Crown },
-    { label: 'VIP Commands', value: status?.vip || (status?.premium ? 'Unlocked' : 'Locked'), icon: Crown },
-    { label: 'Support', value: status?.support || 'Standard', icon: null },
-  ];
+  const statCards = statusLoading
+    ? [
+        { label: 'Status', value: '…', icon: Crown },
+        { label: 'VIP Commands', value: '…', icon: Crown },
+        { label: 'Support', value: '…', icon: null },
+      ]
+    : [
+        { label: 'Status', value: status?.label ?? (status?.premium ? 'Premium' : 'Free'), icon: Crown },
+        { label: 'VIP Commands', value: status?.vip ?? (status?.premium ? 'Unlocked' : 'Locked'), icon: Crown },
+        { label: 'Support', value: status?.support ?? 'Standard', icon: null },
+      ];
 
   return (
     <div className="mx-auto max-w-5xl space-y-6">
@@ -180,7 +219,9 @@ export default function Premium() {
           <h1 className="font-display text-3xl font-bold">Get Premium</h1>
           <p className="mt-1.5 text-sm text-muted">Unlimited nukes, no cooldowns, priority queue.</p>
         </div>
-        {status?.premium ? (
+        {statusLoading ? (
+          <Badge>…</Badge>
+        ) : status?.premium ? (
           <Badge tone="green">
             <Crown size={12} className="mr-1.5" />
             {status.until ? `Until ${new Date(status.until).toLocaleDateString()}` : 'Lifetime'}
@@ -210,11 +251,24 @@ export default function Premium() {
         </div>
       )}
 
+      {done && (
+        <div className="card flex items-center gap-3 border-emerald-500/30 bg-emerald-500/[0.06] p-5">
+          <PartyPopper className="h-5 w-5 text-emerald-400" />
+          <div className="text-sm">
+            <div className="font-semibold text-emerald-300">Premium active</div>
+            <div className="text-xs text-muted">Bot me abhi premium commands chal jayengi.</div>
+          </div>
+          <button onClick={() => { setDone(false); setMsg(null); }} className="btn-ghost ml-auto">
+            Renew
+          </button>
+        </div>
+      )}
+
       <div className="flex flex-wrap gap-2">
         {COINS.map((c) => (
           <button
             key={c.id}
-            onClick={() => { setCoin(c.id); setIntent(null); }}
+            onClick={() => switchCoin(c.id)}
             className={'rounded-xl border px-4 py-2 text-sm transition ' + (coin === c.id
               ? 'border-accent/50 bg-accent/10 text-white'
               : 'border-edge text-muted hover:bg-white/5 hover:text-white')}
@@ -241,7 +295,7 @@ export default function Premium() {
                 </div>
                 <div className="mt-3 flex items-baseline gap-2">
                   <span className="font-display text-3xl font-bold">₹{p.inr}</span>
-                  <span className="text-sm text-muted">/ ${Number(p.usd).toFixed(2)}</span>
+                  <span className="text-sm text-muted">/ ${Number(p.usd || 0).toFixed(2)}</span>
                 </div>
                 <ul className="mt-4 space-y-2">
                   {PERKS.map((perk) => (
@@ -305,7 +359,7 @@ export default function Premium() {
         </div>
       )}
 
-      <PaymentHistory />
+      <PaymentHistory reloadKey={historyKey} />
 
       <div className="card p-5 text-sm text-muted">
         <div className="font-display font-semibold text-white">How it works</div>
