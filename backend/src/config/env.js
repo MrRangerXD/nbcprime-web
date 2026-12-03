@@ -28,7 +28,7 @@ const schema = z.object({
 
   DATABASE_URL: strOr(''),
   DB_SSL: boolFromEnv(true),
-  DB_POOL_MAX: intFromEnv(5),
+  DB_POOL_MAX: intFromEnv(1),
   DB_STATEMENT_TIMEOUT: intFromEnv(0),
   DB_QUERY_TIMEOUT: intFromEnv(20000),
 

@@ -6,6 +6,7 @@ import cookieParser from 'cookie-parser';
 import rateLimit from 'express-rate-limit';
 import { env } from './config/env.js';
 import { attachUser } from './middleware/auth.js';
+import { q } from './db.js';
 
 import authRoutes from './routes/auth.js';
 import publicRoutes from './routes/public.js';
@@ -96,7 +97,16 @@ export function createApp() {
     return attachUser(req, res, next);
   });
 
-  app.get('/api/health', (_req, res) => res.json({ ok: true, ts: Date.now() }));
+  app.get('/api/health', async (_req, res) => {
+    let db = false, boot = null;
+    try {
+      await q('select 1');
+      db = true;
+    } catch (e) {
+      boot = `db:connect: ${e.message}`;
+    }
+    res.json({ ok: db, ts: Date.now(), db, boot, schema: null });
+  });
 
   app.use('/api/auth', authRoutes);
   app.use('/api/public', publicRoutes);
