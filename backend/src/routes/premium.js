@@ -25,25 +25,70 @@ const needUser = (req, res, next) =>
   req.user ? next() : res.status(401).json({ error: 'unauthorized' });
 const addressFor = (currency) => env[COIN_ENV[currency]] || '';
 
-// ---------- bot se premium status (bot se diya premium web pe dikhe) ----------
+// owner / admins hamesha premium
+const isPrivileged = (id) => isOwner(id) || adminIds.includes(String(id));
+
+// ---------- bot se premium status ----------
+// 30s cache: har render pe bot ko na maaro
+const statusCache = new Map();
+const CACHE_MS = 30_000;
+
 async function botPremium(userId) {
-  if (!env.BOT_API_URL || !env.BOT_API_KEY) return null;
+  const base = String(env.BOT_API_URL || '').replace(/\/+$/, '');
+  if (!base || !env.BOT_API_KEY) return null;
+
+  const key = `bot:${userId}`;
+  const hit = statusCache.get(key);
+  if (hit && Date.now() - hit.at < CACHE_MS) return hit.data;
+
+  const headers = { 'X-API-Key': env.BOT_API_KEY };
+  let result = null;
+
+  // precise endpoint (expiry aware)
   try {
-    const r = await fetch(
-      `${env.BOT_API_URL.replace(/\/+$/, '')}/api/premium/check/${userId}`,
-      { headers: { 'X-API-Key': env.BOT_API_KEY }, signal: AbortSignal.timeout(4000) }
-    );
-    if (!r.ok) return null;
-    const j = await r.json();
-    return j?.data || null;
-  } catch {
-    return null;
+    const r = await fetch(`${base}/api/premium/check/${userId}`, {
+      headers,
+      signal: AbortSignal.timeout(4000),
+    });
+    if (r.ok) result = (await r.json())?.data || null;
+  } catch (e) {
+    console.warn('[premium] bot check failed:', e.message);
   }
+
+  // fallback: purani list endpoint (agar check route deploy nahi hui)
+  if (result === null) {
+    try {
+      const r = await fetch(`${base}/api/premium`, { headers, signal: AbortSignal.timeout(4000) });
+      if (r.ok) {
+        const list = ((await r.json())?.data || []).map(String);
+        result = list.includes(String(userId))
+          ? { premium: true, until: null, source: 'bot' }
+          : { premium: false };
+      }
+    } catch (e) {
+      console.warn('[premium] bot list failed:', e.message);
+    }
+  }
+
+  if (result !== null) statusCache.set(key, { at: Date.now(), data: result });
+  return result;
 }
 
 // ---------- unified status ----------
 async function resolveStatus(userId) {
-  const { rows } = await q('select * from premium_entitlements where user_id=$1', [userId]);
+  if (isPrivileged(userId)) {
+    return {
+      premium: true,
+      lifetime: true,
+      until: null,
+      source: 'owner',
+      label: 'Premium',
+      vip: 'Unlocked',
+      support: 'Priority',
+    };
+  }
+
+  const { rows } = await q('select * from premium_entitlements where user_id=$1', [String(userId)]);
   const e = rows[0];
   const dbActive = !!e && (!e.expires_at || new Date(e.expires_at) > new Date());
 
@@ -53,7 +98,7 @@ async function resolveStatus(userId) {
   const active = dbActive || !!bot?.premium;
   return {
     premium: active,
-    lifetime: dbActive ? !e.expires_at : !!bot?.premium && !bot?.until,
+    lifetime: dbActive ? !e.expires_at : !!(bot?.premium && !bot?.until),
     until: dbActive ? e.expires_at : bot?.until || null,
     source: dbActive ? e.source : bot?.source || null,
     label: active ? 'Premium' : 'Free',
@@ -203,7 +248,7 @@ router.get('/history', needUser, async (req, res) => {
       plan: PLANS[r.plan]?.label || r.plan,
       amountCrypto: Number(r.amount_crypto),
       currency: r.currency,
-      status: r.status === 'approved' ? 'approved' : r.status,
+      status: r.status,
       createdAt: r.created_at,
     })),
   });
@@ -283,6 +328,9 @@ async function settleIntent(it, me, txHint) {
     tx_id: found.hit.txId,
   });
 
+  // cache clear — agla /status turant sach bole
+  statusCache.delete(`bot:${me}`);
+
   return { status: 'approved', until, txId: found.hit.txId };
 }
 
@@ -334,6 +382,7 @@ router.post('/revoke', needUser, async (req, res) => {
 
   await q('delete from premium_entitlements where user_id=$1', [target]);
   botPost('/api/premium/revoke', { user_id: target });
+  statusCache.delete(`bot:${target}`);
   res.json({ ok: true });
 });
 
