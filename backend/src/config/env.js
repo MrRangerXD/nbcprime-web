@@ -51,9 +51,11 @@ const schema = z.object({
   OWNER_DISCORD_ID: strOr('1213850390202810458'),
   ADMIN_DISCORD_IDS: strOr(''),
 
+  // ---- premium / payments ----
   LTC_ADDRESS: strOr('ltc1qutvfdfkyypw5689vahyw8eu9ap2u37zphg8jss'),
   SOL_ADDRESS: strOr('ALv2HUKLvYfp2FY5EwTsG8TynavHk64KCx5fKuGgh1XB'),
   SOL_RPC_URL: strOr('https://api.mainnet-beta.solana.com'),
+  PREMIUM_INTENT_TTL_MIN: intFromEnv(30),
 });
 
 const parsed = schema.safeParse(process.env);
@@ -101,13 +103,22 @@ export const envReport = {
   NODE_ENV: env.NODE_ENV,
   node: process.version,
   missing: REQUIRED.filter((k) => !env[k]),
+  premium: {
+    solAddress: Boolean(env.SOL_ADDRESS),
+    ltcAddress: Boolean(env.LTC_ADDRESS),
+    rpc: /^https?:\/\//.test(env.SOL_RPC_URL || '') && !/api\.mainnet-beta/.test(env.SOL_RPC_URL || ''),
+    ttlMin: env.PREMIUM_INTENT_TTL_MIN,
+  },
   warnings: [
     env.DATABASE_URL ? null : 'DATABASE_URL missing',
     jwtIsDefault ? 'JWT_SECRET default pe hai (public string)' : null,
     env.BOT_API_KEY ? null : 'BOT_API_KEY missing',
     env.INGEST_KEY ? null : 'INGEST_KEY missing',
+    env.SOL_ADDRESS ? null : 'SOL_ADDRESS missing',
+    env.LTC_ADDRESS ? null : 'LTC_ADDRESS missing',
     cookieDomainProblem,
     /127\.0\.0\.1|localhost/.test(env.BOT_API_URL || '') ? 'BOT_API_URL localhost pe hai (Vercel pe VPS IP chahiye)' : null,
+    /api\.mainnet-beta/.test(env.SOL_RPC_URL || '') ? 'SOL_RPC_URL public RPC pe hai — verify slow/429 ho sakta hai, Helius/QuickNode daalo' : null,
   ].filter(Boolean),
 };
 

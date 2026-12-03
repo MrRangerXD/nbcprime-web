@@ -1,280 +1,298 @@
-import { Router } from 'express';
-import { requireAuth } from '../middleware/auth.js';
-import { pool, one, many, q, mapRow } from '../db.js';
-import { ADDRESSES, quote, paymentUri, findPayment } from '../services/crypto.js';
-import { grantPremium } from '../services/premium.js';
-import { env } from '../config/env.js';
+import express from 'express';
+import QRCode from 'qrcode';
+import * as dbModule from '../db.js';
+import { env, adminIds, isOwner } from '../config/env.js';
+import { getPrices, toCrypto, inrPerUsd } from '../lib/prices.js';
+import { findPayment } from '../lib/chain.js';
+import { botPost } from '../lib/botPush.js';
 
-const router = Router();
+const router = express.Router();
 
-export const PLANS = {
-  '10d':  { id: '10d',  label: '10 Days',  inr: 30,  usd: 0.32, days: 10 },
-  '30d':  { id: '30d',  label: '30 Days',  inr: 80,  usd: 0.84, days: 30 },
-  'life': { id: 'life', label: 'Lifetime', inr: 435, usd: 4.57, days: null },
+const pool = dbModule.pool ?? dbModule.default ?? dbModule;
+const q = (text, params) => pool.query(text, params);
+
+const PLANS = {
+  '10d': { label: '10 Days', days: 10, inr: 30 },
+  '30d': { label: '30 Days', days: 30, inr: 80 },
+  life:  { label: 'Lifetime', days: null, inr: 435 },
 };
+const COIN_ENV = { SOL: 'SOL_ADDRESS', LTC: 'LTC_ADDRESS' };
+const TTL_MS = (env.PREMIUM_INTENT_TTL_MIN || 30) * 60_000;
 
-const CURRENCIES = ['LTC', 'SOL'];
-const INTENT_MINUTES = 30;
-const SETTLE_WINDOW_HOURS = 24;
+const uid = (req) =>
+  String(req.user?.id ?? req.user?.discordId ?? req.user?.discord_id ?? req.user?.user_id ?? '');
+const needUser = (req, res, next) =>
+  req.user ? next() : res.status(401).json({ error: 'unauthorized' });
+const addressFor = (currency) => env[COIN_ENV[currency]] || '';
 
-const toleranceFor = (cur, amt) => Math.max(amt * 0.01, cur === 'LTC' ? 0.0002 : 0.00002);
-
-const buildIntent = (row) => ({
-  id: row.id,
-  plan: row.plan,
-  label: PLANS[row.plan]?.label ?? row.plan,
-  currency: row.currency,
-  amount: Number(row.amountCrypto),
-  address: row.payAddress,
-  uri: paymentUri(row.currency, row.payAddress, Number(row.amountCrypto)),
-  expiresAt: row.expiresAt,
-  usd: PLANS[row.plan]?.usd ?? null,
-  inr: PLANS[row.plan]?.inr ?? null,
-});
-
-const ingestKey = (req) =>
-  req.get('x-ingest-key') || req.get('x-api-key') ||
-  (req.get('authorization') || '').replace(/^Bearer\s+/i, '');
-
-const isActive = (u) => Boolean(u?.isPremium) && (!u.premiumUntil || new Date(u.premiumUntil).getTime() > Date.now());
-const isExpired = (row) => {
-  if (!row?.expiresAt) return true;
-  const t = new Date(row.expiresAt).getTime();
-  return !Number.isNaN(t) && t < Date.now();
-};
-
-router.get('/plans', (_req, res) => {
-  res.json({ ok: true, plans: Object.values(PLANS), currencies: CURRENCIES });
-});
-
-// ---- bot bridge: ek user ----
-router.get('/check/:discordId', async (req, res) => {
-  if (ingestKey(req) !== env.INGEST_KEY) return res.status(401).json({ ok: false, error: 'bad_key' });
-  const u = await one('select is_premium, premium_until, premium_source from users where discord_id = $1', [req.params.discordId]);
-  if (!u) return res.json({ ok: true, premium: false });
-  res.json({ ok: true, premium: isActive(u), until: u.premiumUntil || null, source: u.premiumSource || null });
-});
-
-// ---- bot bridge: bulk ----
-router.post('/check-bulk', async (req, res) => {
-  if (ingestKey(req) !== env.INGEST_KEY) return res.status(401).json({ ok: false, error: 'bad_key' });
-  const ids = (req.body?.ids || []).map(String);
-  if (!ids.length) return res.json({ ok: true, premium: {} });
-  const rows = await many('select discord_id, is_premium, premium_until from users where discord_id = any($1)', [ids]);
-  const premium = Object.fromEntries(ids.map((id) => [id, false]));
-  for (const r of rows) premium[r.discordId] = isActive(r);
-  res.json({ ok: true, premium });
-});
-
-// ---- bot bridge: FULL snapshot (premium.py isko use karta hai) ----
-router.get('/snapshot', async (req, res) => {
-  if (ingestKey(req) !== env.INGEST_KEY) return res.status(401).json({ ok: false, error: 'bad_key' });
-  const rows = await many(
-    `select discord_id, premium_until, premium_source from users
-      where is_premium = true and (premium_until is null or premium_until > now())`
-  );
-  res.json({
-    ok: true,
-    count: rows.length,
-    users: Object.fromEntries(rows.map((r) => [r.discordId, { until: r.premiumUntil, source: r.premiumSource }])),
-  });
-});
-
-router.get('/status', requireAuth, async (req, res) => {
-  const uid = req.user.discordId;
-  const [last, open] = await Promise.all([
-    one('select * from premium_requests where discord_id=$1 order by created_at desc limit 1', [uid]),
-    one(
-      `select * from premium_requests
-        where discord_id=$1 and status <> 'approved' and txid is null
-          and created_at > now() - make_interval(hours => $2::int)
-        order by created_at desc limit 1`,
-      [uid, SETTLE_WINDOW_HOURS]
-    ),
-  ]);
-
-  res.json({
-    ok: true,
-    premium: isActive(req.user),
-    until: req.user.premiumUntil || null,
-    source: req.user.premiumSource || null,
-    pending: open ? buildIntent(open) : null,
-    expired: open ? isExpired(open) : false,
-    last: last ? { id: last.id, plan: last.plan, status: last.status, currency: last.currency } : null,
-  });
-});
-
-async function settle(client, row, txid, reviewedBy) {
-  const upd = await client.query(
-    `update premium_requests set status='approved', txid=$2, paid_at=now(), reviewed_at=now(), reviewed_by=$3
-      where id=$1 and status <> 'approved'`,
-    [row.id, txid, reviewedBy]
-  );
-  if (!upd.rowCount) return false;
-  await grantPremium(row.discordId, row.durationDays, 'crypto:' + row.currency, client);
-  return true;
+function paymentUri(intent) {
+  const label = PLANS[intent.plan]?.label || 'Premium';
+  return intent.currency === 'SOL'
+    ? `solana:${intent.address}?amount=${intent.amount_crypto}&label=NBCPrime&message=${encodeURIComponent(label)}`
+    : `litecoin:${intent.address}?amount=${intent.amount_crypto}&label=NBCPrime&message=${encodeURIComponent(label)}`;
 }
 
-const chainLookup = async (row) => {
-  try {
-    return await findPayment(row.currency, row.payAddress, Number(row.amountCrypto),
-      toleranceFor(row.currency, Number(row.amountCrypto)), new Date(row.createdAt).getTime());
-  } catch { return null; }
-};
+const intentPayload = (row) => ({
+  id: row.id,
+  plan: row.plan,
+  label: PLANS[row.plan]?.label || row.plan,
+  currency: row.currency,
+  amount: Number(row.amount_crypto),
+  address: row.address,
+  expiresAt: row.expires_at,
+  uri: paymentUri(row),
+  qr: `/api/premium/invoice/${row.id}/qr.svg`,
+});
 
-router.post('/intent', requireAuth, async (req, res) => {
-  const plan = PLANS[req.body?.plan];
-  const currency = String(req.body?.currency || 'LTC').toUpperCase();
-  if (!plan) return res.status(400).json({ ok: false, error: 'bad_plan' });
-  if (!CURRENCIES.includes(currency)) return res.status(400).json({ ok: false, error: 'bad_currency' });
+let sweeping = false;
+function sweep() {
+  if (sweeping) return;
+  sweeping = true;
+  setInterval(() => {
+    q("update payment_intents set status='expired' where status='pending' and expires_at < now()")
+      .catch(() => {});
+  }, 120_000).unref?.();
+}
+sweep();
 
-  const uid = req.user.discordId;
+// ---------- plans (public) ----------
+router.get('/plans', async (_req, res) => {
+  const prices = await getPrices();
+  const rate = inrPerUsd(prices);
+  res.json({
+    plans: Object.entries(PLANS).map(([id, v]) => ({
+      id,
+      label: v.label,
+      inr: v.inr,
+      usd: Number((v.inr / rate).toFixed(2)),
+    })),
+  });
+});
 
-  // purane unpaid intents pe pehle chain scan — paisa kho na jaye
-  const settled = [];
-  const open = await many(
-    `select * from premium_requests
-      where discord_id=$1 and status <> 'approved' and txid is null
-        and created_at > now() - make_interval(hours => $2::int)`,
-    [uid, SETTLE_WINDOW_HOURS]
+// ---------- status ----------
+router.get('/status', needUser, async (req, res) => {
+  const me = uid(req);
+  const { rows: ent } = await q('select * from premium_entitlements where user_id=$1', [me]);
+  const e = ent[0];
+  const active = !!e && (!e.expires_at || new Date(e.expires_at) > new Date());
+
+  const { rows: pend } = await q(
+    `select * from payment_intents
+     where user_id=$1 and status='pending' and expires_at > now()
+     order by created_at desc limit 1`,
+    [me]
   );
 
-  for (const r of open) {
-    const hit = await chainLookup(r);
-    if (!hit) continue;
-    const client = await pool.connect();
-    try {
-      await client.query('begin');
-      const clash = await client.query('select id from premium_requests where txid=$1 and id<>$2', [hit.txid, r.id]);
-      if (!clash.rowCount && await settle(client, r, hit.txid, 'chain:auto')) settled.push({ plan: r.plan, txid: hit.txid });
-      await client.query('commit');
-    } catch {
-      await client.query('rollback').catch(() => {});
-    } finally { client.release(); }
+  res.json({
+    premium: active,
+    lifetime: active ? !e.expires_at : false,
+    until: active ? e.expires_at : null,
+    source: active ? e.source : null,
+    pending: pend[0] ? intentPayload(pend[0]) : null,
+  });
+});
+
+// ---------- create intent ----------
+router.post('/intent', needUser, async (req, res) => {
+  const me = uid(req);
+  const { plan, currency } = req.body || {};
+  const p = PLANS[plan];
+  if (!p) return res.status(400).json({ error: 'bad_plan' });
+  if (!COIN_ENV[currency]) return res.status(400).json({ error: 'bad_currency' });
+
+  const address = addressFor(currency);
+  if (!address) return res.status(500).json({ error: 'address_missing' });
+
+  const prices = await getPrices();
+  const amount = toCrypto(p.inr, currency, prices[currency].inr);
+  if (!amount || amount <= 0) return res.status(500).json({ error: 'price_unavailable' });
+
+  // purane pending: agar pay ho chuke hain to settle karo, warna cancel
+  const settled = [];
+  const { rows: old } = await q(
+    "select * from payment_intents where user_id=$1 and status='pending'",
+    [me]
+  );
+  for (const it of old) {
+    const done = await settleIntent(it, me).catch(() => null);
+    if (done) settled.push({ id: it.id, plan: it.plan, amount: Number(it.amount_crypto), currency: it.currency });
+    else await q("update payment_intents set status='expired' where id=$1", [it.id]);
   }
 
-  await q(`update premium_requests set status='cancelled' where discord_id=$1 and status='pending' and txid is null`, [uid]);
-
-  let price;
-  try { price = await quote(currency, plan.usd); }
-  catch { return res.status(503).json({ ok: false, error: 'rate_unavailable' }); }
-
-  const row = await one(
-    `insert into premium_requests
-       (discord_id, username, plan, amount_inr, amount_usd, duration_days, currency, amount_crypto, pay_address, expires_at)
-     values ($1,$2,$3,$4,$5,$6,$7,$8,$9, now() + make_interval(mins => $10::int))
+  const { rows } = await q(
+    `insert into payment_intents
+       (user_id, plan, currency, amount_inr, amount_crypto, address, expires_at)
+     values ($1,$2,$3,$4,$5,$6, now() + ($7 || ' milliseconds')::interval)
      returning *`,
-    [uid, req.user.username, plan.id, plan.inr, plan.usd, plan.days, currency, price.amount, ADDRESSES[currency], INTENT_MINUTES]
+    [me, plan, currency, p.inr, amount, address, TTL_MS]
   );
 
-  res.json({ ok: true, intent: buildIntent(row), settled });
+  res.json({ intent: intentPayload(rows[0]), settled });
 });
 
-router.post('/verify/:id', requireAuth, async (req, res) => {
-  const client = await pool.connect();
-  try {
-    await client.query('begin');
-    const locked = await client.query('select * from premium_requests where id=$1 for update', [req.params.id]);
-    const r = locked.rows[0] ? mapRow(locked.rows[0]) : null;
+// ---------- verify ----------
+router.post('/verify/:id', needUser, async (req, res) => {
+  const me = uid(req);
+  const { rows } = await q('select * from payment_intents where id=$1 and user_id=$2', [
+    req.params.id,
+    me,
+  ]);
+  const it = rows[0];
+  if (!it) return res.status(404).json({ error: 'not_found' });
+  if (it.status === 'approved') return res.json({ status: 'approved' });
+  if (it.status === 'expired') return res.json({ status: 'expired' });
 
-    if (!r || String(r.discordId) !== String(req.user.discordId)) {
-      await client.query('rollback');
-      return res.status(404).json({ ok: false, error: 'not_found' });
-    }
-    if (r.status === 'approved') {
-      await client.query('rollback');
-      return res.json({ ok: true, status: 'approved', premium: true, txid: r.txid });
-    }
-
-    const expired = isExpired(r);
-    let hit = null;
-    try {
-      hit = await findPayment(r.currency, r.payAddress, Number(r.amountCrypto),
-        toleranceFor(r.currency, Number(r.amountCrypto)), new Date(r.createdAt).getTime());
-    } catch {
-      await client.query('rollback');
-      return res.json({ ok: true, status: expired ? 'expired' : 'pending', error: 'chain_unreachable' });
-    }
-
-    if (!hit) {
-      if (expired) {
-        await client.query(`update premium_requests set status='expired' where id=$1 and status <> 'approved'`, [r.id]);
-        await client.query('commit');
-        return res.json({ ok: true, status: 'expired' });
-      }
-      await client.query('rollback');
-      return res.json({ ok: true, status: 'pending' });
-    }
-
-    const clash = await client.query('select id from premium_requests where txid=$1 and id<>$2', [hit.txid, r.id]);
-    if (clash.rowCount) {
-      await client.query('rollback');
-      return res.json({ ok: true, status: 'pending', error: 'tx_already_used' });
-    }
-
-    if (!await settle(client, r, hit.txid, 'chain')) {
-      await client.query('rollback');
-      return res.json({ ok: true, status: 'approved', premium: true, txid: hit.txid });
-    }
-
-    await client.query('commit');
-    res.json({ ok: true, status: 'approved', premium: true, txid: hit.txid });
-  } catch (e) {
-    await client.query('rollback').catch(() => {});
-    console.error('[premium/verify]', e);
-    if (!res.headersSent) res.status(500).json({ ok: false, error: 'verify_failed' });
-  } finally { client.release(); }
+  const out = await settleIntent(it, me, (req.body || {}).txId);
+  if (out.error) return res.status(200).json({ status: 'pending', error: out.error });
+  return res.json({ status: out.status });
 });
 
-router.post('/cancel/:id', requireAuth, async (req, res) => {
-  await q(`update premium_requests set status='cancelled'
-            where id=$1 and discord_id=$2 and status='pending' and txid is null`,
-    [req.params.id, req.user.discordId]);
+// ---------- cancel ----------
+router.post('/cancel/:id', needUser, async (req, res) => {
+  await q(
+    "update payment_intents set status='expired' where id=$1 and user_id=$2 and status='pending'",
+    [req.params.id, uid(req)]
+  );
   res.json({ ok: true });
 });
 
-router.get('/history', requireAuth, async (req, res) => {
-  const rows = await many(
-    `select id, plan, status, currency, amount_crypto, amount_inr, txid, created_at, paid_at
-       from premium_requests where discord_id=$1 order by created_at desc limit 25`,
-    [req.user.discordId]
+// ---------- history ----------
+router.get('/history', needUser, async (req, res) => {
+  const { rows } = await q(
+    `select id, plan, currency, amount_crypto, status, created_at
+     from payment_intents where user_id=$1 order by created_at desc limit 25`,
+    [uid(req)]
   );
-  res.json({ ok: true, data: rows });
+  res.json({
+    data: rows.map((r) => ({
+      id: r.id,
+      plan: PLANS[r.plan]?.label || r.plan,
+      amountCrypto: Number(r.amount_crypto),
+      currency: r.currency,
+      status: r.status,
+      createdAt: r.created_at,
+    })),
+  });
 });
 
-// ---- Vercel cron: har 5 min me pending intents scan ----
-router.get('/cron/verify', async (req, res) => {
-  if (env.CRON_SECRET && req.query.key !== env.CRON_SECRET) {
-    return res.status(401).json({ ok: false, error: 'bad_cron_key' });
+// ---------- core: verify + grant ----------
+async function settleIntent(it, me, txHint) {
+  if (new Date(it.expires_at) < new Date()) {
+    await q("update payment_intents set status='expired' where id=$1", [it.id]);
+    return { status: 'expired' };
   }
 
-  const rows = await many(
-    `select * from premium_requests
-      where status <> 'approved' and txid is null
-        and created_at > now() - make_interval(hours => $1::int)
-      order by created_at desc limit 40`,
-    [SETTLE_WINDOW_HOURS]
+  let found;
+  try {
+    found = await findPayment({
+      currency: it.currency,
+      amountCrypto: Number(it.amount_crypto),
+      sinceSec: Math.floor(new Date(it.created_at).getTime() / 1000),
+      txHint,
+      until: it.last_sig || undefined,
+    });
+  } catch (e) {
+    console.error('[verify]', it.currency, e.message);
+    return { status: 'pending', error: 'chain_unreachable' };
+  }
+
+  if (found.newestSig && found.newestSig !== it.last_sig) {
+    await q('update payment_intents set last_sig=$1 where id=$2', [found.newestSig, it.id]);
+  }
+  if (!found.hit) return { status: 'pending' };
+
+  const led = await q(
+    `insert into payment_ledger (tx_id, currency, intent_id, amount_crypto)
+     values ($1,$2,$3,$4) on conflict (tx_id) do nothing returning tx_id`,
+    [found.hit.txId, it.currency, it.id, found.hit.amount]
+  );
+  if (!led.rowCount) {
+    await q("update payment_intents set status='rejected', tx_id=$1 where id=$2", [found.hit.txId, it.id]);
+    return { status: 'rejected', error: 'tx_already_used' };
+  }
+
+  const plan = PLANS[it.plan];
+  const { rows: ex } = await q('select expires_at from premium_entitlements where user_id=$1', [me]);
+
+  let until = null;
+  if (plan.days) {
+    const base =
+      ex[0]?.expires_at && new Date(ex[0].expires_at) > new Date()
+        ? new Date(ex[0].expires_at)
+        : new Date();
+    until = new Date(base.getTime() + plan.days * 86400_000);
+  }
+
+  await q(
+    `insert into premium_entitlements (user_id, plan, source, starts_at, expires_at, updated_at)
+     values ($1,$2,$3, now(), $4, now())
+     on conflict (user_id) do update
+       set plan = excluded.plan,
+           source = excluded.source,
+           expires_at = case
+             when premium_entitlements.expires_at is null then null
+             when excluded.expires_at is null then null
+             else excluded.expires_at end,
+           updated_at = now()`,
+    [me, it.plan, `web:${me}`, until]
   );
 
-  let approved = 0;
-  for (const r of rows) {
-    const hit = await chainLookup(r);
-    if (!hit) {
-      if (isExpired(r)) await q(`update premium_requests set status='expired' where id=$1 and status<>'approved'`, [r.id]);
-      continue;
-    }
-    const client = await pool.connect();
-    try {
-      await client.query('begin');
-      const clash = await client.query('select id from premium_requests where txid=$1 and id<>$2', [hit.txid, r.id]);
-      if (!clash.rowCount && await settle(client, r, hit.txid, 'cron')) approved++;
-      await client.query('commit');
-    } catch {
-      await client.query('rollback').catch(() => {});
-    } finally { client.release(); }
-  }
+  await q("update payment_intents set status='approved', tx_id=$1, settled_at=now() where id=$2", [
+    found.hit.txId,
+    it.id,
+  ]);
 
-  res.json({ ok: true, scanned: rows.length, approved });
+  botPost('/api/premium/grant', {
+    user_id: me,
+    until: until ? until.toISOString() : null,
+    source: `web:${me}`,
+    plan: it.plan,
+    tx_id: found.hit.txId,
+  });
+
+  return { status: 'approved', until, txId: found.hit.txId };
+}
+
+// ---------- qr svg (public) ----------
+router.get('/invoice/:id/qr.svg', async (req, res) => {
+  const { rows } = await q('select * from payment_intents where id=$1', [req.params.id]);
+  const it = rows[0];
+  if (!it) return res.status(404).end();
+
+  const svg = await QRCode.toString(paymentUri(it), {
+    type: 'svg',
+    errorCorrectionLevel: 'M',
+    margin: 2,
+    width: 512,
+    color: { dark: '#000000ff', light: '#ffffffff' },
+  });
+  res.type('image/svg+xml').set('Cache-Control', 'public, max-age=600').send(svg);
+});
+
+// ---------- bot snapshot ----------
+router.get('/snapshot', async (req, res) => {
+  if (req.get('x-ingest-key') !== env.INGEST_KEY) {
+    return res.status(401).json({ error: 'unauthorized' });
+  }
+  const { rows } = await q(
+    `select user_id, expires_at, source from premium_entitlements
+     where expires_at is null or expires_at > now()`
+  );
+  const users = {};
+  for (const r of rows) users[r.user_id] = { until: r.expires_at, source: r.source };
+  res.json({ ok: true, users, count: rows.length });
+});
+
+// ---------- admin revoke ----------
+router.post('/revoke', needUser, async (req, res) => {
+  const me = uid(req);
+  if (!isOwner(me) && !adminIds.includes(me)) return res.status(403).json({ error: 'admin_only' });
+  const target = String((req.body || {}).user_id || '');
+  if (!target) return res.status(400).json({ error: 'bad_user_id' });
+
+  await q('delete from premium_entitlements where user_id=$1', [target]);
+  botPost('/api/premium/revoke', { user_id: target });
+  res.json({ ok: true });
 });
 
 export default router;

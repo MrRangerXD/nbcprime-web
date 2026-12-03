@@ -19,7 +19,10 @@ import premiumRoutes from './routes/premium.js';
 import botRoutes from './routes/bot.js';
 
 const NO_AUTH_PREFIXES = ['/api/public', '/api/ingest', '/api/bot'];
-const NO_AUTH_EXACT = ['/api/health', '/api/diag'];
+// ADD: plans + snapshot cookie ke bina (snapshot apni X-Ingest-Key khud check karta hai)
+const NO_AUTH_EXACT = ['/api/health', '/api/diag', '/api/premium/plans', '/api/premium/snapshot'];
+// ADD: QR <img> header nahi bhejta
+const NO_AUTH_PATTERNS = [/^\/api\/premium\/invoice\/[^/]+\/qr\.svg$/];
 
 // FIX: hardcoded domain hata diya -> apne hi env se origin nikaalo
 const frontendOrigin = (() => {
@@ -89,6 +92,7 @@ export function createApp() {
   app.use((req, res, next) => {
     if (NO_AUTH_EXACT.includes(req.path)) return next();
     if (NO_AUTH_PREFIXES.some((p) => req.path.startsWith(p))) return next();
+    if (NO_AUTH_PATTERNS.some((re) => re.test(req.path))) return next();
     return attachUser(req, res, next);
   });
 
