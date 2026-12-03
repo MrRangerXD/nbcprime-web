@@ -40,13 +40,23 @@ const toConfig = (row) => {
 };
 
 // ================================================================
-// PREMIUM — DB (web purchase) + bot (manual grant / boost) dono
-// Ek jagah se sach, taaki badge aur status card kabhi alag na bolein.
+// PREMIUM — owner/admin bypass + DB (web purchase) + bot (manual/boost)
+// Ek hi sach, taaki badge aur status card kabhi alag na bolein.
 // ================================================================
 const botBase = () => String(process.env.BOT_API_URL || '').replace(/\/+$/, '');
 
+const isPrivileged = (id) =>
+  String(id) === String(process.env.OWNER_DISCORD_ID || '') ||
+  String(process.env.ADMIN_DISCORD_IDS || '')
+    .split(',').map((s) => s.trim()).filter(Boolean).includes(String(id));
+
 async function premiumStatus(userId) {
   const uid = String(userId);
+
+  // 0) owner / admins
+  if (isPrivileged(uid)) {
+    return { premium: true, lifetime: true, until: null, source: 'owner' };
+  }
 
   // 1) website purchase / admin grant (DB authoritative)
   try {
@@ -66,9 +76,11 @@ async function premiumStatus(userId) {
 
   // 2) bot side (manual /premium_add ya server boost)
   if (botBase() && process.env.BOT_API_KEY) {
+    const headers = { 'X-API-Key': process.env.BOT_API_KEY };
+
     try {
       const r = await fetch(`${botBase()}/api/premium/check/${uid}`, {
-        headers: { 'X-API-Key': process.env.BOT_API_KEY },
+        headers,
         signal: AbortSignal.timeout(3000),
       });
       if (r.ok) {
@@ -79,6 +91,17 @@ async function premiumStatus(userId) {
       }
     } catch (e) {
       console.warn('[me] premium bot check failed:', e.message);
+    }
+
+    // fallback: purani list endpoint
+    try {
+      const r = await fetch(`${botBase()}/api/premium`, { headers, signal: AbortSignal.timeout(3000) });
+      if (r.ok) {
+        const list = ((await r.json())?.data || []).map(String);
+        if (list.includes(uid)) return { premium: true, lifetime: false, until: null, source: 'bot' };
+      }
+    } catch (e) {
+      console.warn('[me] premium bot list failed:', e.message);
     }
   }
 
