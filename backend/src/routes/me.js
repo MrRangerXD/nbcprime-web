@@ -1,3 +1,4 @@
+import { botPost } from '../lib/botPush.js';
 import { Router } from 'express';
 import { requireAuth } from '../middleware/auth.js';
 import { many, scalar, one, q } from '../db.js';
@@ -38,11 +39,85 @@ const toConfig = (row) => {
   return cfg;
 };
 
+// ================================================================
+// PREMIUM — DB (web purchase) + bot (manual grant / boost) dono
+// Ek jagah se sach, taaki badge aur status card kabhi alag na bolein.
+// ================================================================
+const botBase = () => String(process.env.BOT_API_URL || '').replace(/\/+$/, '');
+
+async function premiumStatus(userId) {
+  const uid = String(userId);
+
+  // 1) website purchase / admin grant (DB authoritative)
+  try {
+    const row = await one(
+      'select expires_at, source from premium_entitlements where user_id = $1',
+      [uid]
+    );
+    if (row) {
+      const active = !row.expires_at || new Date(row.expires_at) > new Date();
+      if (active) {
+        return { premium: true, lifetime: !row.expires_at, until: row.expires_at, source: row.source };
+      }
+    }
+  } catch (e) {
+    console.warn('[me] premium db check failed:', e.message);
+  }
+
+  // 2) bot side (manual /premium_add ya server boost)
+  if (botBase() && process.env.BOT_API_KEY) {
+    try {
+      const r = await fetch(`${botBase()}/api/premium/check/${uid}`, {
+        headers: { 'X-API-Key': process.env.BOT_API_KEY },
+        signal: AbortSignal.timeout(3000),
+      });
+      if (r.ok) {
+        const d = (await r.json())?.data;
+        if (d?.premium) {
+          return { premium: true, lifetime: !d.until, until: d.until || null, source: d.source || 'bot' };
+        }
+      }
+    } catch (e) {
+      console.warn('[me] premium bot check failed:', e.message);
+    }
+  }
+
+  return { premium: false, lifetime: false, until: null, source: null };
+}
+
 // FIX: poora row (encrypted access_token/refresh_token) leak ho raha tha
-router.get('/', (req, res) => {
+// + premium flag merge (badge / sidebar gating ke liye)
+router.get('/', wrap(async (req, res) => {
   const { accessToken, refreshToken, ...user } = req.user;
-  res.json({ ok: true, user });
-});
+  const premium = await premiumStatus(req.user.discordId);
+  res.json({
+    ok: true,
+    user: {
+      ...user,
+      premium: premium.premium,
+      premiumLifetime: premium.lifetime,
+      premiumUntil: premium.until,
+      premiumSource: premium.source,
+    },
+  });
+}));
+
+// badge / plan card ke liye alag, halka endpoint
+router.get('/premium', wrap(async (req, res) => {
+  const premium = await premiumStatus(req.user.discordId);
+  res.json({
+    ok: true,
+    data: {
+      premium: premium.premium,
+      lifetime: premium.lifetime,
+      until: premium.until,
+      source: premium.source,
+      label: premium.premium ? 'Premium' : 'Free',
+      vip: premium.premium ? 'Unlocked' : 'Locked',
+      support: premium.premium ? 'Priority' : 'Standard',
+    },
+  });
+}));
 
 router.get('/stats', wrap(async (req, res) => {
   const uid = req.user.discordId;

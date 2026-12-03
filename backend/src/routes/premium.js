@@ -25,6 +25,43 @@ const needUser = (req, res, next) =>
   req.user ? next() : res.status(401).json({ error: 'unauthorized' });
 const addressFor = (currency) => env[COIN_ENV[currency]] || '';
 
+// ---------- bot se premium status (bot se diya premium web pe dikhe) ----------
+async function botPremium(userId) {
+  if (!env.BOT_API_URL || !env.BOT_API_KEY) return null;
+  try {
+    const r = await fetch(
+      `${env.BOT_API_URL.replace(/\/+$/, '')}/api/premium/check/${userId}`,
+      { headers: { 'X-API-Key': env.BOT_API_KEY }, signal: AbortSignal.timeout(4000) }
+    );
+    if (!r.ok) return null;
+    const j = await r.json();
+    return j?.data || null;
+  } catch {
+    return null;
+  }
+}
+
+// ---------- unified status ----------
+async function resolveStatus(userId) {
+  const { rows } = await q('select * from premium_entitlements where user_id=$1', [userId]);
+  const e = rows[0];
+  const dbActive = !!e && (!e.expires_at || new Date(e.expires_at) > new Date());
+
+  let bot = null;
+  if (!dbActive) bot = await botPremium(userId);
+
+  const active = dbActive || !!bot?.premium;
+  return {
+    premium: active,
+    lifetime: dbActive ? !e.expires_at : !!bot?.premium && !bot?.until,
+    until: dbActive ? e.expires_at : bot?.until || null,
+    source: dbActive ? e.source : bot?.source || null,
+    label: active ? 'Premium' : 'Free',
+    vip: active ? 'Unlocked' : 'Locked',
+    support: active ? 'Priority' : 'Standard',
+  };
+}
+
 function paymentUri(intent) {
   const label = PLANS[intent.plan]?.label || 'Premium';
   return intent.currency === 'SOL'
@@ -55,7 +92,6 @@ function sweep() {
 }
 sweep();
 
-// ---------- plans (public) ----------
 router.get('/plans', async (_req, res) => {
   const prices = await getPrices();
   const rate = inrPerUsd(prices);
@@ -65,16 +101,14 @@ router.get('/plans', async (_req, res) => {
       label: v.label,
       inr: v.inr,
       usd: Number((v.inr / rate).toFixed(2)),
+      days: v.days,
     })),
   });
 });
 
-// ---------- status ----------
 router.get('/status', needUser, async (req, res) => {
   const me = uid(req);
-  const { rows: ent } = await q('select * from premium_entitlements where user_id=$1', [me]);
-  const e = ent[0];
-  const active = !!e && (!e.expires_at || new Date(e.expires_at) > new Date());
+  const status = await resolveStatus(me);
 
   const { rows: pend } = await q(
     `select * from payment_intents
@@ -83,16 +117,9 @@ router.get('/status', needUser, async (req, res) => {
     [me]
   );
 
-  res.json({
-    premium: active,
-    lifetime: active ? !e.expires_at : false,
-    until: active ? e.expires_at : null,
-    source: active ? e.source : null,
-    pending: pend[0] ? intentPayload(pend[0]) : null,
-  });
+  res.json({ ...status, pending: pend[0] ? intentPayload(pend[0]) : null });
 });
 
-// ---------- create intent ----------
 router.post('/intent', needUser, async (req, res) => {
   const me = uid(req);
   const { plan, currency } = req.body || {};
@@ -107,7 +134,6 @@ router.post('/intent', needUser, async (req, res) => {
   const amount = toCrypto(p.inr, currency, prices[currency].inr);
   if (!amount || amount <= 0) return res.status(500).json({ error: 'price_unavailable' });
 
-  // purane pending: agar pay ho chuke hain to settle karo, warna cancel
   const settled = [];
   const { rows: old } = await q(
     "select * from payment_intents where user_id=$1 and status='pending'",
@@ -115,7 +141,8 @@ router.post('/intent', needUser, async (req, res) => {
   );
   for (const it of old) {
     const done = await settleIntent(it, me).catch(() => null);
-    if (done) settled.push({ id: it.id, plan: it.plan, amount: Number(it.amount_crypto), currency: it.currency });
+    if (done?.status === 'approved')
+      settled.push({ id: it.id, plan: it.plan, amount: Number(it.amount_crypto), currency: it.currency });
     else await q("update payment_intents set status='expired' where id=$1", [it.id]);
   }
 
@@ -130,7 +157,7 @@ router.post('/intent', needUser, async (req, res) => {
   res.json({ intent: intentPayload(rows[0]), settled });
 });
 
-// ---------- verify ----------
+// ---------- verify: explicit messages ----------
 router.post('/verify/:id', needUser, async (req, res) => {
   const me = uid(req);
   const { rows } = await q('select * from payment_intents where id=$1 and user_id=$2', [
@@ -139,15 +166,23 @@ router.post('/verify/:id', needUser, async (req, res) => {
   ]);
   const it = rows[0];
   if (!it) return res.status(404).json({ error: 'not_found' });
-  if (it.status === 'approved') return res.json({ status: 'approved' });
-  if (it.status === 'expired') return res.json({ status: 'expired' });
+  if (it.status === 'approved')
+    return res.json({ status: 'approved', message: 'Payment pehle hi confirm ho chuka hai.' });
+  if (it.status === 'expired')
+    return res.json({ status: 'expired', message: 'Payment window expire ho gaya. Naya QR banao.' });
 
   const out = await settleIntent(it, me, (req.body || {}).txId);
-  if (out.error) return res.status(200).json({ status: 'pending', error: out.error });
-  return res.json({ status: out.status });
+
+  if (out.status === 'approved')
+    return res.json({ status: 'approved', message: 'Payment mil gaya. Premium activate ho gaya.' });
+  if (out.status === 'rejected')
+    return res.json({ status: 'rejected', message: 'Ye transaction pehle use ho chuka hai.' });
+  if (out.error === 'chain_unreachable')
+    return res.json({ status: 'pending', error: 'chain_unreachable', message: 'Chain se connect nahi hua, 1 min baad phir dabao.' });
+
+  return res.json({ status: 'pending', message: 'Payment nahi mila. Do Payment — exact amount bhejo, phir Verify dabao.' });
 });
 
-// ---------- cancel ----------
 router.post('/cancel/:id', needUser, async (req, res) => {
   await q(
     "update payment_intents set status='expired' where id=$1 and user_id=$2 and status='pending'",
@@ -156,7 +191,6 @@ router.post('/cancel/:id', needUser, async (req, res) => {
   res.json({ ok: true });
 });
 
-// ---------- history ----------
 router.get('/history', needUser, async (req, res) => {
   const { rows } = await q(
     `select id, plan, currency, amount_crypto, status, created_at
@@ -169,13 +203,12 @@ router.get('/history', needUser, async (req, res) => {
       plan: PLANS[r.plan]?.label || r.plan,
       amountCrypto: Number(r.amount_crypto),
       currency: r.currency,
-      status: r.status,
+      status: r.status === 'approved' ? 'approved' : r.status,
       createdAt: r.created_at,
     })),
   });
 });
 
-// ---------- core: verify + grant ----------
 async function settleIntent(it, me, txHint) {
   if (new Date(it.expires_at) < new Date()) {
     await q("update payment_intents set status='expired' where id=$1", [it.id]);
@@ -208,7 +241,7 @@ async function settleIntent(it, me, txHint) {
   );
   if (!led.rowCount) {
     await q("update payment_intents set status='rejected', tx_id=$1 where id=$2", [found.hit.txId, it.id]);
-    return { status: 'rejected', error: 'tx_already_used' };
+    return { status: 'rejected' };
   }
 
   const plan = PLANS[it.plan];
@@ -253,23 +286,33 @@ async function settleIntent(it, me, txHint) {
   return { status: 'approved', until, txId: found.hit.txId };
 }
 
-// ---------- qr svg (public) ----------
 router.get('/invoice/:id/qr.svg', async (req, res) => {
   const { rows } = await q('select * from payment_intents where id=$1', [req.params.id]);
   const it = rows[0];
   if (!it) return res.status(404).end();
 
-  const svg = await QRCode.toString(paymentUri(it), {
-    type: 'svg',
-    errorCorrectionLevel: 'M',
-    margin: 2,
-    width: 512,
-    color: { dark: '#000000ff', light: '#ffffffff' },
-  });
-  res.type('image/svg+xml').set('Cache-Control', 'public, max-age=600').send(svg);
+  const uri = paymentUri(it);
+  try {
+    const svg = await QRCode.toString(uri, {
+      type: 'svg',
+      errorCorrectionLevel: 'M',
+      margin: 2,
+      width: 512,
+      color: { dark: '#000000ff', light: '#ffffffff' },
+    });
+    return res.type('image/svg+xml').set('Cache-Control', 'public, max-age=600').send(svg);
+  } catch (e) {
+    console.warn('[qr] fallback:', e.message);
+    return res
+      .set('Cache-Control', 'no-store')
+      .redirect(
+        302,
+        'https://api.qrserver.com/v1/create-qr-code/?size=512x512&margin=8&ecc=M&data=' +
+          encodeURIComponent(uri)
+      );
+  }
 });
 
-// ---------- bot snapshot ----------
 router.get('/snapshot', async (req, res) => {
   if (req.get('x-ingest-key') !== env.INGEST_KEY) {
     return res.status(401).json({ error: 'unauthorized' });
@@ -283,7 +326,6 @@ router.get('/snapshot', async (req, res) => {
   res.json({ ok: true, users, count: rows.length });
 });
 
-// ---------- admin revoke ----------
 router.post('/revoke', needUser, async (req, res) => {
   const me = uid(req);
   if (!isOwner(me) && !adminIds.includes(me)) return res.status(403).json({ error: 'admin_only' });

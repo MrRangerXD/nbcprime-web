@@ -5,12 +5,6 @@ import { api } from '../lib/api';
 import { useAuth } from '../context/AuthContext';
 import { Badge } from '../components/ui';
 
-const FALLBACK = [
-  { id: '10d', label: '10 Days', inr: 30, usd: 0.32 },
-  { id: '30d', label: '30 Days', inr: 80, usd: 0.84 },
-  { id: 'life', label: 'Lifetime', inr: 435, usd: 4.57 },
-];
-
 const PERKS = [
   'Unlimited nukes & mass actions',
   'No command cooldowns',
@@ -24,7 +18,7 @@ const COINS = [
 ];
 
 const qr = (data) =>
-  `https://api.qrserver.com/v1/create-qr-code/?size=200x200&margin=0&data=${encodeURIComponent(data)}`;
+  `https://api.qrserver.com/v1/create-qr-code/?size=220x220&margin=8&ecc=M&data=${encodeURIComponent(data)}`;
 
 const fmtAmount = (n) => {
   const s = Number(n).toFixed(8);
@@ -62,7 +56,7 @@ export default function Premium() {
   const { user, refresh } = useAuth();
   const navigate = useNavigate();
 
-  const [plans, setPlans] = useState(FALLBACK);
+  const [plans, setPlans] = useState([]);
   const [status, setStatus] = useState(null);
   const [coin, setCoin] = useState('LTC');
   const [intent, setIntent] = useState(null);
@@ -101,20 +95,20 @@ export default function Premium() {
       const r = await api.post(`/api/premium/verify/${current.id}`);
 
       if (r.status === 'approved') {
-        setMsg({ ok: true, text: 'Payment confirmed. Premium activated.' });
+        setMsg({ ok: true, text: r.message || 'Payment confirmed. Premium activated.' });
         setIntent(null);
         loadStatus();
         refresh?.();
       } else if (r.status === 'expired') {
-        setMsg({ ok: false, text: 'Payment window expired. Start again.' });
+        setMsg({ ok: false, text: r.message || 'Payment window expired. Start again.' });
         setIntent(null);
-      } else if (r.error === 'chain_unreachable') {
-        if (!silent) setMsg({ ok: false, text: 'Could not reach the chain. Retry in a moment.' });
+      } else if (r.status === 'rejected') {
+        setMsg({ ok: false, text: r.message || 'Transaction already used.' });
       } else if (!silent) {
-        setMsg({ ok: false, text: 'No matching transaction yet. Give it a minute.' });
+        setMsg({ ok: false, text: r.message || 'Payment nahi mila. Do Payment, phir Verify dabao.' });
       }
-    } catch {
-      if (!silent) setMsg({ ok: false, text: 'Verify failed. Retry.' });
+    } catch (e) {
+      if (!silent) setMsg({ ok: false, text: String(e.message).replace(/_/g, ' ') });
     } finally {
       setChecking(false);
     }
@@ -122,7 +116,7 @@ export default function Premium() {
 
   useEffect(() => {
     if (!intent) return;
-    const id = setInterval(() => check(true), 15000);
+    const id = setInterval(() => check(true), 12000);
     return () => clearInterval(id);
   }, [intent, check]);
 
@@ -143,12 +137,13 @@ export default function Premium() {
       const r = await api.post('/api/premium/intent', { plan: planId, currency: coin });
 
       if (r.settled?.length) {
-        setMsg({ ok: true, text: 'Your earlier payment was confirmed and Premium is now active.' });
+        setMsg({ ok: true, text: 'Tumhara pichla payment confirm ho gaya — premium active hai.' });
         refresh?.();
+        loadStatus();
       }
 
       setIntent(r.intent);
-      setLeft(Math.max(0, Math.floor((new Date(r.intent.expiresAt) - Date.now()) / 1000))); // FIX
+      setLeft(Math.max(0, Math.floor((new Date(r.intent.expiresAt) - Date.now()) / 1000)));
     } catch (e) {
       setMsg({ ok: false, text: String(e.message).replace(/_/g, ' ') });
     } finally {
@@ -172,6 +167,12 @@ export default function Premium() {
   const mm = String(Math.floor(left / 60)).padStart(2, '0');
   const ss = String(left % 60).padStart(2, '0');
 
+  const statCards = [
+    { label: 'Status', value: status?.label || (status?.premium ? 'Premium' : 'Free'), icon: Crown },
+    { label: 'VIP Commands', value: status?.vip || (status?.premium ? 'Unlocked' : 'Locked'), icon: Crown },
+    { label: 'Support', value: status?.support || 'Standard', icon: null },
+  ];
+
   return (
     <div className="mx-auto max-w-5xl space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-3">
@@ -187,6 +188,18 @@ export default function Premium() {
         ) : (
           <Badge>Not subscribed</Badge>
         )}
+      </div>
+
+      <div className="grid gap-4 sm:grid-cols-3">
+        {statCards.map((c) => (
+          <div key={c.label} className="card p-5">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] uppercase tracking-wider text-muted">{c.label}</span>
+              {c.icon && <Crown className="h-3.5 w-3.5 text-muted" />}
+            </div>
+            <div className="mt-3 font-display text-2xl font-bold">{c.value}</div>
+          </div>
+        ))}
       </div>
 
       {msg && (
@@ -223,6 +236,9 @@ export default function Premium() {
                   </span>
                 )}
                 <div className="text-[11px] uppercase tracking-wider text-muted">{p.label}</div>
+                <div className="mt-1 text-xs text-muted">
+                  {p.days ? `${p.days} days access` : 'One time — never expires'}
+                </div>
                 <div className="mt-3 flex items-baseline gap-2">
                   <span className="font-display text-3xl font-bold">₹{p.inr}</span>
                   <span className="text-sm text-muted">/ ${Number(p.usd).toFixed(2)}</span>
@@ -243,12 +259,12 @@ export default function Premium() {
           })}
         </div>
       ) : (
-        <div className="card grid gap-5 p-5 sm:grid-cols-[200px_1fr]">
-          <div className="rounded-xl bg-white p-2">
+        <div className="card grid gap-5 p-5 sm:grid-cols-[220px_1fr]">
+          <div className="self-start rounded-xl bg-white p-2">
             <img
               src={qr(intent.uri)}
               alt="payment qr"
-              className="h-full w-full"
+              className="mx-auto block h-full w-full"
               onError={(e) => { e.currentTarget.style.display = 'none'; }}
             />
           </div>
@@ -283,7 +299,7 @@ export default function Premium() {
             </div>
 
             <p className="mt-3 text-xs text-muted">
-              Auto-checking every 15 seconds. Send the exact amount shown — it is matched on-chain.
+              Payment bhejne ke baad Verify dabao — exact amount match hone par hi approve hoga. Auto-check 12s.
             </p>
           </div>
         </div>
@@ -294,8 +310,8 @@ export default function Premium() {
       <div className="card p-5 text-sm text-muted">
         <div className="font-display font-semibold text-white">How it works</div>
         <p className="mt-1">
-          Pick a plan, scan the QR or copy the address, then send the exact crypto amount. Once the
-          transaction confirms on-chain, Premium activates automatically — no admin approval needed.
+          Plan chuno, QR scan karo ya address copy karo, exact amount bhejo, phir Verify dabao. Transaction
+          chain pe milte hi premium turant activate — koi admin approval nahi.
         </p>
       </div>
     </div>
